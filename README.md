@@ -1,0 +1,90 @@
+# sysmon
+
+Монитор системных ресурсов, построенный **только на парсинге `/proc`** — без
+psutil, без `vmstat`/`iostat`, без обращений к `/sys`. Пишет на Python (uv),
+HTTP API на FastAPI.
+
+## Что умеет
+
+| Источник `/proc` | Что отдаём |
+|---|---|
+| `/proc/stat` | загрузка CPU (суммарно и по ядрам, %), `procs_running`, `procs_blocked` |
+| `/proc/cpuinfo` | модель CPU, vendor, физические/логические ядра, частота |
+| `/proc/meminfo` | память: total/used/free/available, buffers, cached, swap |
+| `/proc/diskstats` | активность блочных устройств (чтения/записи, сектора, ms, очередь) |
+| `/proc/net/dev` | сетевой трафик по интерфейсам |
+| `/proc/loadavg` | нагрузка 1/5/15 мин, running/total процессов |
+| `/proc/uptime` | аптайм |
+
+Данные **cumulative** (с boot). Проценты CPU и скорости сети считаются как дельта
+между двумя последовательными запросами. На первом запросе `usage_percent` и
+`*_bytes_per_sec` возвращаются как `null` — нужно хотя бы два среза.
+
+> Почему нет процента занятого места на дисках: `/proc` не несёт информации о
+> свободном пространстве файловой системы. Доступна активность дисков
+> (счётчики чтения/записи), но не `df`.
+
+## Запуск локально (uv)
+
+```bash
+uv sync
+uv run sysmon
+# или напрямую:
+# uv run uvicorn sysmon.api:app --host 0.0.0.0 --port 8000
+```
+
+API: `http://<host>:8000/docs` (Swagger UI), эндпоинты:
+
+- `GET /api/v1/overview` — всё сразу
+- `GET /api/v1/cpu`
+- `GET /api/v1/memory`
+- `GET /api/v1/disks`
+- `GET /api/v1/network`
+- `GET /api/v1/system`
+- `GET /health` — проверка, что `/proc` доступен (503, если нет)
+
+Переменные окружения:
+
+- `SYSMON_PROC_ROOT` — путь к `/proc` (по умолчанию `/proc`)
+- `HOST`, `PORT` — интерфейс/порт для `uv run sysmon` (по умолчанию `0.0.0.0:8000`)
+- `SYSMON_RELOAD=1` — режим reload uvicorn для разработки
+
+## Тесты
+
+```bash
+uv run pytest
+```
+
+## Docker
+
+Сборка и запуск:
+
+```bash
+docker compose up --build
+```
+
+В `docker-compose.yml` хост-каталог `/proc` монтируется в контейнер в режиме
+`:ro`, а контейнер делит с хостом сетевые и PID-неймспейсы (`network_mode: host`
+и `pid: host`) — поэтому монитор показывает **ресурсы хоста**, а не контейнера:
+CPU, память, диски, интерфейсы сети, нагрузку, аптайм. `ports:` при этом не нужен:
+приложение слушает хост-порт `8000` напрямую.
+
+Сборка вручную:
+
+```bash
+docker build -t sysmon .
+docker run --rm --pid=host --network=host -v /proc:/proc:ro sysmon
+```
+
+## Структура проекта
+
+```
+src/sysmon/
+├── parsers.py      # чистые парсеры файлов /proc (без состояния)
+├── collectors.py   # состояние между запросами: дельты, проценты, скорости
+├── models.py       # pydantic-схемы ответов
+├── api.py          # FastAPI-приложение
+├── cli.py          # запуск с помощью uvicorn
+└── __main__.py
+tests/              # pytest: парсеры + интеграция API на фиктивных /proc
+```

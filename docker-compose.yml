@@ -1,0 +1,18 @@
+# Host /proc is mounted read-only, and the container shares the host's PID
+# and network namespaces, so sysmon reads every host metric: CPU, memory,
+# disks, network interfaces, load, uptime — not the container's own.
+services:
+  sysmon:
+    build: .
+    image: sysmon:0.1.0
+    container_name: sysmon
+    pid: host
+    network_mode: host
+    volumes:
+      - /proc:/proc:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped

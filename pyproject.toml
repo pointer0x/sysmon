@@ -1,0 +1,30 @@
+[project]
+name = "sysmon"
+version = "0.1.0"
+description = "System resource monitor based purely on /proc parsing"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic>=2.7",
+]
+
+[project.scripts]
+sysmon = "sysmon.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sysmon"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
