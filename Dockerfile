@@ -1,8 +1,8 @@
 # ---------- builder ----------
 FROM python:3.13-slim-bookworm AS builder
 
-# uv: the project's package/dependency manager
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+# uv: the project's package/dependency manager (pinned to the version used locally)
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /bin/
 
 ENV UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=1 \
@@ -24,9 +24,14 @@ FROM python:3.13-slim-bookworm
 ENV PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH"
 
+# Non-root user: the app only needs to read /proc, nothing to write
+RUN groupadd --system app && useradd --system --no-create-home --gid app --shell /usr/sbin/nologin app
+
 WORKDIR /app
 
-COPY --from=builder /app/.venv ./.venv
+COPY --from=builder --chown=app:app /app/.venv ./.venv
+
+USER app
 
 # The app reads /proc at runtime; the host /proc is mounted read-only by
 # docker-compose (see docker-compose.yml) so metrics describe the host.
