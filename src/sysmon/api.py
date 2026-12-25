@@ -7,12 +7,16 @@ Environment variables:
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 
-from . import __version__
+from .version import __version__
 from .collectors import Collector
 from .models import (
     CpuResponse,
@@ -24,6 +28,8 @@ from .models import (
     SystemResponse,
 )
 
+logger = logging.getLogger(__name__)
+
 ENDPOINTS = [
     "/api/v1/overview",
     "/api/v1/cpu",
@@ -34,18 +40,47 @@ ENDPOINTS = [
 ]
 
 
-def create_app(proc_root: str | Path | None = None) -> FastAPI:
+def create_app(proc_root: str | Path | None = None, collector: Collector | None = None) -> FastAPI:
     root = Path(proc_root or os.environ.get("SYSMON_PROC_ROOT", "/proc"))
-    collector = Collector(root)
+    collector = collector or Collector(root)
+
+    async def sample_loop() -> None:
+        while True:
+            await asyncio.sleep(1.0)
+            try:
+                collector.sample()
+            except Exception:
+                # An unreadable /proc must not stop the loop; keep the
+                # last good snapshot and retry on the next tick.
+                logger.exception("CPU/network sample failed")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        # First measurement synchronously, so the app serves a snapshot from
+        # the very first request. Failures here are not fatal: the loop below
+        # keeps retrying.
+        try:
+            collector.sample()
+        except Exception:
+            logger.exception("initial CPU/network sample failed")
+        task = asyncio.create_task(sample_loop())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     app = FastAPI(
         title="sysmon",
         description=(
             "System resource monitor built purely on /proc parsing. "
             "CPU percentages and network rates are computed from the delta "
-            "between successive requests; the first request reports cumulative values only."
+            "between the two most recent 1-second samples; the first "
+            "measurement reports cumulative values only."
         ),
         version=__version__,
+        lifespan=lifespan,
     )
 
     def fail(e: Exception) -> HTTPException:

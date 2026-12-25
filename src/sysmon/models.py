@@ -26,6 +26,8 @@ class CpuTimes(BaseModel):
 
     @computed_field
     def total(self) -> int:
+        # The kernel already includes guest and guest_nice inside user and
+        # nice respectively, so adding them here would double-count them.
         return (
             self.user
             + self.nice
@@ -35,8 +37,6 @@ class CpuTimes(BaseModel):
             + self.irq
             + self.softirq
             + self.steal
-            + self.guest
-            + self.guest_nice
         )
 
     @computed_field
@@ -141,6 +141,10 @@ class NetInterfaceResponse(BaseModel):
 
 
 class SystemResponse(BaseModel):
+    """System-level counters from /proc (all process-related fields are
+    *tasks*, i.e. threads — /proc/loadavg and /proc/stat count threads,
+    not userspace processes)."""
+
     timestamp: datetime
     uptime_seconds: float
     uptime_formatted: str
@@ -148,9 +152,9 @@ class SystemResponse(BaseModel):
     load_5: float
     load_15: float
     last_pid: int
-    running_processes: int | None
-    blocked_processes: int | None
-    total_processes: int | None
+    running_tasks: int | None
+    blocked_tasks: int | None
+    total_tasks: int | None
 
 
 class OverviewResponse(BaseModel):

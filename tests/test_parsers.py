@@ -108,8 +108,8 @@ def test_parse_loadavg():
     assert load.load_1 == 0.18
     assert load.load_5 == 0.22
     assert load.load_15 == 0.34
-    assert load.running == 2
-    assert load.total_procs == 1197
+    assert load.running_tasks == 2
+    assert load.total_tasks == 1197
     assert load.last_pid == 226629
 
 
@@ -128,7 +128,7 @@ def test_parse_diskstats():
     assert nvme.reads_completed == 95879
     assert nvme.writes_completed == 189269
     assert nvme.sectors_written == 15225205
-    assert nvme.ms_writing == 629599
+    assert nvme.write_time_ms == 629599
     assert nvme.time_in_queue_ms == 244702
     assert nvme.weighted_time_in_queue_ms == 719541
     assert by_name["zram0"].reads_completed == 109
@@ -144,3 +144,17 @@ def test_parse_netdev():
     wlan = by_name["wlan0"]
     assert wlan.rx_packets == 1394289
     assert wlan.tx_drop == 82
+
+
+def test_total_excludes_guest_and_guest_nice_double_count():
+    """Kernel already counts guest/guest_nice inside user/nice."""
+    from sysmon.models import CpuTimes, busy_percent
+
+    times = CpuTimes(
+        user=50, nice=0, system=0, idle=50,
+        iowait=0, irq=0, softirq=0, steal=0,
+        guest=50, guest_nice=0,
+    )
+    assert times.total == 100
+    delta = CpuTimes.diff(times, CpuTimes())
+    assert busy_percent(delta) == 50.0

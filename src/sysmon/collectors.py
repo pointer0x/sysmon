@@ -1,14 +1,19 @@
-"""Stateful collectors: read /proc and compute deltas / rates.
+"""Stateful collectors: read /proc and keep the latest computed result.
 
-A :class:`Collector` is meant to be a singleton per process (shared by
-the FastAPI endpoints). It keeps the previous sample in memory so the
-first request can only report cumulative values; percentages and rates
-are computed from the delta between successive requests.
+The background sampler (see api.py) calls :meth:`Collector.sample` once
+per second. Endpoints then only read the stored snapshots — they never
+read /proc or compute deltas themselves.
+
+CPU percentages and network rates are computed from the delta between the
+two most recent samples, so the very first measurement reports cumulative
+values only (percentages and rates are ``null``). Memory, disks and
+system counters are stateless: endpoints read them from /proc live.
 """
 from __future__ import annotations
 
 import threading
 import time
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -41,61 +46,102 @@ def format_uptime(seconds: float) -> str:
 
 
 class Collector:
+    """Keeps the last CPU/network snapshot; reads /proc for the rest."""
+
     def __init__(self, proc_root: str | Path = "/proc"):
         self.proc_root = Path(proc_root)
         self._lock = threading.Lock()
-        self._cpu_prev: tuple[float, CpuTimes] | None = None
-        self._core_prev: dict[int, tuple[float, CpuTimes]] = {}
-        self._net_prev: dict[str, tuple[float, int, int]] = {}
+        self._cpu_prev: tuple[float, CpuTimes, dict[int, CpuTimes]] | None = None
+        self._net_prev: tuple[float, dict[str, tuple[int, int]]] | None = None
+        self._latest_cpu: CpuResponse | None = None
+        self._latest_net: list[NetInterfaceResponse] | None = None
 
     def _read(self, name: str) -> str:
         return (self.proc_root / name).read_text(encoding="utf-8")
 
-    # -- CPU -------------------------------------------------------------
+    # -- Measurement (called by the background loop only) ───────────────
 
-    def cpu(self) -> CpuResponse:
+    def sample(self) -> None:
+        """Read CPU and network counters, compute deltas, store the result.
+
+        Raises on /proc errors so the caller can keep the loop alive; the
+        last good snapshot is left in place.
+        """
         parsed = parsers.parse_stat(self._read("stat"))
-        info = parsers.parse_cpuinfo(self._read("cpuinfo"))
-        now = time.time()
-
         if parsed.overall is None:
             raise RuntimeError("no overall CPU line in /proc/stat")
+        info = parsers.parse_cpuinfo(self._read("cpuinfo"))
+        net_counters = parsers.parse_netdev(self._read("net/dev"))
+        now = time.time()
 
         with self._lock:
-            prev = self._cpu_prev
+            # -- CPU
             usage: float | None = None
-            if prev is not None:
-                delta = CpuTimes.diff(parsed.overall, prev[1])
-                usage = busy_percent(delta)
-            self._cpu_prev = (now, parsed.overall)
-
             cores: list[CpuCoreResponse] = []
+            prev = self._cpu_prev
+            if prev is not None:
+                usage = busy_percent(CpuTimes.diff(parsed.overall, prev[1]))
             for idx in sorted(parsed.cores):
                 times = parsed.cores[idx]
-                core_prev = self._core_prev.get(idx)
                 core_usage: float | None = None
-                if core_prev is not None:
-                    core_usage = busy_percent(CpuTimes.diff(times, core_prev[1]))
+                if prev is not None:
+                    prev_core = prev[2].get(idx)
+                    if prev_core is not None:
+                        core_usage = busy_percent(CpuTimes.diff(times, prev_core))
                 cores.append(CpuCoreResponse(index=idx, usage_percent=core_usage, total=times))
-                self._core_prev[idx] = (now, times)
+            cpu_snapshot = CpuResponse(
+                timestamp=utcnow(),
+                model_name=info.model_name,
+                vendor_id=info.vendor_id,
+                physical_cores=info.physical_cores,
+                logical_cores=info.logical_cores,
+                cpu_mhz=info.cpu_mhz,
+                total=parsed.overall,
+                usage_percent=usage,
+                cores=cores,
+            )
 
-            # drop per-core entries that no longer exist
-            for idx in [i for i in self._core_prev if i not in parsed.cores]:
-                del self._core_prev[idx]
+            # -- Network
+            net_snapshot: list[NetInterfaceResponse] = []
+            prev_net = self._net_prev
+            for c in net_counters:
+                rx_rate: float | None = None
+                tx_rate: float | None = None
+                if prev_net is not None:
+                    prev_entry = prev_net[1].get(c.name)
+                    if prev_entry is not None:
+                        elapsed = now - prev_net[0]
+                        if elapsed > 0 and c.rx_bytes >= prev_entry[0] and c.tx_bytes >= prev_entry[1]:
+                            rx_rate = round((c.rx_bytes - prev_entry[0]) / elapsed, 2)
+                            tx_rate = round((c.tx_bytes - prev_entry[1]) / elapsed, 2)
+                net_snapshot.append(
+                    NetInterfaceResponse(
+                        **asdict(c),
+                        rx_bytes_per_sec=rx_rate,
+                        tx_bytes_per_sec=tx_rate,
+                    )
+                )
 
-        return CpuResponse(
-            timestamp=utcnow(),
-            model_name=info.model_name,
-            vendor_id=info.vendor_id,
-            physical_cores=info.physical_cores,
-            logical_cores=info.logical_cores,
-            cpu_mhz=info.cpu_mhz,
-            total=parsed.overall,
-            usage_percent=usage,
-            cores=cores,
-        )
+            self._cpu_prev = (now, parsed.overall, dict(parsed.cores))
+            self._net_prev = (now, {c.name: (c.rx_bytes, c.tx_bytes) for c in net_counters})
+            self._latest_cpu = cpu_snapshot
+            self._latest_net = net_snapshot
 
-    # -- Memory ------------------------------------------------------------
+    # -- Snapshot accessors for endpoints ────────────────────────────────
+
+    def cpu(self) -> CpuResponse:
+        with self._lock:
+            if self._latest_cpu is None:
+                raise RuntimeError("no CPU sample yet")
+            return self._latest_cpu
+
+    def network(self) -> list[NetInterfaceResponse]:
+        with self._lock:
+            if self._latest_net is None:
+                raise RuntimeError("no network sample yet")
+            return self._latest_net
+
+    # -- Stateless reads (endpoints serve these live) ─────────────────────
 
     def memory(self) -> MemoryResponse:
         values = parsers.parse_meminfo(self._read("meminfo"))
@@ -129,97 +175,14 @@ class Collector:
             swap_used_percent=round(100.0 * swap_used / swap_total, 2) if swap_total else 0.0,
         )
 
-    # -- Disks --------------------------------------------------------------
-
     def disks(self) -> list[DiskStatResponse]:
         counters = parsers.parse_diskstats(self._read("diskstats"))
-        return [
-            DiskStatResponse(
-                name=c.name,
-                major=c.major,
-                minor=c.minor,
-                reads_completed=c.reads_completed,
-                writes_completed=c.writes_completed,
-                reads_merged=c.reads_merged,
-                writes_merged=c.writes_merged,
-                sectors_read=c.sectors_read,
-                sectors_written=c.sectors_written,
-                read_time_ms=c.ms_reading,
-                write_time_ms=c.ms_writing,
-                io_in_progress_ticks=c.io_in_progress_ticks,
-                time_in_queue_ms=c.time_in_queue_ms,
-                weighted_time_in_queue_ms=c.weighted_time_in_queue_ms,
-            )
-            for c in counters
-        ]
-
-    # -- Network -----------------------------------------------------------
-
-    def network(self) -> list[NetInterfaceResponse]:
-        counters = parsers.parse_netdev(self._read("net/dev"))
-        now = time.time()
-
-        with self._lock:
-            out: list[NetInterfaceResponse] = []
-            for c in counters:
-                prev = self._net_prev.get(c.name)
-                rx_rate: float | None = None
-                tx_rate: float | None = None
-                if prev is not None:
-                    prev_ts, prev_rx, prev_tx = prev
-                    elapsed = now - prev_ts
-                    if elapsed > 0 and c.rx_bytes >= prev_rx and c.tx_bytes >= prev_tx:
-                        rx_rate = round((c.rx_bytes - prev_rx) / elapsed, 2)
-                        tx_rate = round((c.tx_bytes - prev_tx) / elapsed, 2)
-
-                out.append(
-                    NetInterfaceResponse(
-                        name=c.name,
-                        rx_bytes=c.rx_bytes,
-                        rx_packets=c.rx_packets,
-                        rx_errs=c.rx_errs,
-                        rx_drop=c.rx_drop,
-                        rx_fifo=c.rx_fifo,
-                        rx_frame=c.rx_frame,
-                        rx_compressed=c.rx_compressed,
-                        rx_multicast=c.rx_multicast,
-                        tx_bytes=c.tx_bytes,
-                        tx_packets=c.tx_packets,
-                        tx_errs=c.tx_errs,
-                        tx_drop=c.tx_drop,
-                        tx_fifo=c.tx_fifo,
-                        tx_colls=c.tx_colls,
-                        tx_carrier=c.tx_carrier,
-                        tx_compressed=c.tx_compressed,
-                        rx_bytes_per_sec=rx_rate,
-                        tx_bytes_per_sec=tx_rate,
-                    )
-                )
-            self._net_prev = {c.name: (now, c.rx_bytes, c.tx_bytes) for c in counters}
-        return out
-
-    # -- System -------------------------------------------------------------
+        return [DiskStatResponse(**asdict(c)) for c in counters]
 
     def system(self) -> SystemResponse:
         load = parsers.parse_loadavg(self._read("loadavg"))
         uptime = parsers.parse_uptime(self._read("uptime"))
-        stat_text = self._read("stat")
-        procs_running = None
-        procs_blocked = None
-        for line in stat_text.splitlines():
-            parts = line.split()
-            if not parts:
-                continue
-            if parts[0] == "procs_running" and len(parts) == 2:
-                try:
-                    procs_running = int(parts[1])
-                except ValueError:
-                    pass
-            elif parts[0] == "procs_blocked" and len(parts) == 2:
-                try:
-                    procs_blocked = int(parts[1])
-                except ValueError:
-                    pass
+        stat = parsers.parse_stat(self._read("stat"))
 
         return SystemResponse(
             timestamp=utcnow(),
@@ -229,12 +192,12 @@ class Collector:
             load_5=load.load_5,
             load_15=load.load_15,
             last_pid=load.last_pid,
-            running_processes=procs_running,
-            blocked_processes=procs_blocked,
-            total_processes=load.total_procs,
+            running_tasks=stat.procs_running,
+            blocked_tasks=stat.procs_blocked,
+            total_tasks=load.total_tasks,
         )
 
-    # -- Overview -------------------------------------------------------------
+    # -- Overview: deltas from the snapshot, the rest read live ───────────
 
     def overview(self) -> OverviewResponse:
         return OverviewResponse(

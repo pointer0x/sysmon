@@ -34,8 +34,8 @@ class LoadAvg:
     load_1: float
     load_5: float
     load_15: float
-    running: int
-    total_procs: int
+    running_tasks: int
+    total_tasks: int
     last_pid: int
 
 
@@ -53,11 +53,11 @@ class DiskCounters:
     reads_completed: int
     reads_merged: int
     sectors_read: int
-    ms_reading: int
+    read_time_ms: int
     writes_completed: int
     writes_merged: int
     sectors_written: int
-    ms_writing: int
+    write_time_ms: int
     io_in_progress_ticks: int
     time_in_queue_ms: int
     weighted_time_in_queue_ms: int
@@ -213,8 +213,8 @@ def parse_loadavg(text: str) -> LoadAvg:
         load_1=float(parts[0]),
         load_5=float(parts[1]),
         load_15=float(parts[2]),
-        running=int(running_total[0]) if running_total else 0,
-        total_procs=int(running_total[1]) if len(running_total) > 1 else 0,
+        running_tasks=int(running_total[0]) if running_total else 0,
+        total_tasks=int(running_total[1]) if len(running_total) > 1 else 0,
         last_pid=int(parts[4]) if len(parts) > 4 else 0,
     )
 
@@ -247,11 +247,11 @@ def parse_diskstats(text: str) -> list[DiskCounters]:
                 reads_completed=nums[0],
                 reads_merged=nums[1],
                 sectors_read=nums[2],
-                ms_reading=nums[3],
+                read_time_ms=nums[3],
                 writes_completed=nums[4],
                 writes_merged=nums[5],
                 sectors_written=nums[6],
-                ms_writing=nums[7],
+                write_time_ms=nums[7],
                 io_in_progress_ticks=nums[8],
                 time_in_queue_ms=nums[9],
                 weighted_time_in_queue_ms=nums[10] if len(nums) > 10 else 0,
