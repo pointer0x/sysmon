@@ -18,9 +18,11 @@ from fastapi import FastAPI, HTTPException
 
 from .version import __version__
 from .collectors import Collector
+from .docker_monitor import DockerCollector
 from .models import (
     CpuResponse,
     DiskStatResponse,
+    DockerOverviewResponse,
     MemoryResponse,
     NetInterfaceResponse,
     OverviewResponse,
@@ -37,12 +39,18 @@ ENDPOINTS = [
     "/api/v1/disks",
     "/api/v1/network",
     "/api/v1/system",
+    "/api/v1/docker",
 ]
 
 
-def create_app(proc_root: str | Path | None = None, collector: Collector | None = None) -> FastAPI:
+def create_app(
+    proc_root: str | Path | None = None,
+    collector: Collector | None = None,
+    docker_collector: DockerCollector | None = None,
+) -> FastAPI:
     root = Path(proc_root or os.environ.get("SYSMON_PROC_ROOT", "/proc"))
     collector = collector or Collector(root)
+    docker_collector = docker_collector or DockerCollector()
 
     async def sample_loop() -> None:
         while True:
@@ -140,10 +148,16 @@ def create_app(proc_root: str | Path | None = None, collector: Collector | None 
         except (OSError, RuntimeError, ValueError) as e:
             raise fail(e)
 
+    @app.get("/api/v1/docker", response_model=DockerOverviewResponse, tags=["docker"])
+    def docker() -> DockerOverviewResponse:
+        # Never 503: an unreachable docker-socket-proxy surfaces as
+        # available=false inside the payload instead of breaking the API.
+        return docker_collector.containers()
+
     @app.get("/api/v1/overview", response_model=OverviewResponse, tags=["overview"])
     def overview() -> OverviewResponse:
         try:
-            return collector.overview()
+            return collector.overview(docker=docker_collector.containers())
         except (OSError, RuntimeError, ValueError) as e:
             raise fail(e)
 

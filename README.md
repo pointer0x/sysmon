@@ -43,6 +43,7 @@ API: `http://<host>:8000/docs` (Swagger UI), эндпоинты:
 - `GET /api/v1/disks`
 - `GET /api/v1/network`
 - `GET /api/v1/system`
+- `GET /api/v1/docker` — контейнеры Docker (см. «Docker monitoring»)
 - `GET /health` — проверка, что `/proc` доступен (503, если нет)
 
 Переменные окружения:
@@ -50,6 +51,9 @@ API: `http://<host>:8000/docs` (Swagger UI), эндпоинты:
 - `SYSMON_PROC_ROOT` — путь к `/proc` (по умолчанию `/proc`)
 - `HOST`, `PORT` — интерфейс/порт для `uv run sysmon` (по умолчанию `0.0.0.0:8000`)
 - `SYSMON_RELOAD=1` — режим reload uvicorn для разработки
+- `DOCKER_HOST` — адрес docker-socket-proxy (по умолчанию `http://127.0.0.1:2375`);
+  поддерживаются только `tcp://`/`http://` значения
+- `SYSMON_DOCKER_PROXY_URL` — запасной вариант адреса прокси, если `DOCKER_HOST` не задан
 
 ## Тесты
 
@@ -71,6 +75,31 @@ docker compose up --build
 CPU, память, диски, интерфейсы сети, нагрузку, аптайм. `ports:` при этом не нужен:
 приложение слушает хост-порт `8000` напрямую.
 
+## Docker monitoring
+
+Раздел `/api/v1/docker` отдаёт список контейнеров хоста (имя, образ, статус,
+аптайм running-контейнеров, проброшенные порты, restart count, метки).
+
+`/var/run/docker.sock` в sysmon **не монтируется**. Вместо этого в compose
+поднят `docker-socket-proxy` (Tecnativa): сокет смонтирован только в него, а
+прокси даёт только чтение — `CONTAINERS=1`, `POST=0`. Sysmon обращается к
+прокси по `http://127.0.0.1:2375` через httpx; порт прокси опубликован на
+loopback (`127.0.0.1:2375:2375`), доступный sysmon'у через `network_mode: host`.
+
+Ошибки прокси (недоступен, 5xx) не роняют API: эндпоинт отвечает
+`available: false` + `error`, остальные разделы продолжают работать.
+
+Без прокси локально раздел просто сообщит, что прокси недоступен — можно
+поднять его вручную:
+
+```bash
+docker run -d --name docker-socket-proxy \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro \
+  -e CONTAINERS=1 -e POST=0 \
+  -p 127.0.0.1:2375:2375 \
+  docker.io/tecnativa/docker-socket-proxy:latest
+```
+
 Сборка вручную:
 
 ```bash
@@ -82,11 +111,14 @@ docker run --rm --pid=host --network=host -v /proc:/proc:ro sysmon
 
 ```
 src/sysmon/
-├── parsers.py      # чистые парсеры файлов /proc (без состояния)
-├── collectors.py   # фоновый сэмплер: последний снапшот CPU/сети, остальное live
-├── models.py       # pydantic-схемы ответов
-├── api.py          # FastAPI-приложение
-├── cli.py          # запуск с помощью uvicorn
+├── parsers.py         # чистые парсеры файлов /proc (без состояния)
+├── collectors.py      # фоновый сэмплер: последний снапшот CPU/сети, остальное live
+├── docker_monitor.py  # список контейнеров через docker-socket-proxy (httpx)
+├── models.py          # pydantic-схемы ответов
+├── api.py             # FastAPI-приложение
+├── cli.py             # запуск с помощью uvicorn
+├── utils.py           # общие утилиты (utcnow, format_uptime)
 └── __main__.py
 tests/              # pytest: парсеры + интеграция API на фиктивных /proc
+                  # + docker-раздел с мок-прокси
 ```

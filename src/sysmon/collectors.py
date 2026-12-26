@@ -14,10 +14,11 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import asdict
-from datetime import datetime, timezone
 from pathlib import Path
 
 from . import parsers
+from .models import DockerOverviewResponse
+from .utils import format_uptime, utcnow
 from .models import (
     CpuCoreResponse,
     CpuResponse,
@@ -31,18 +32,6 @@ from .models import (
 )
 
 KB = 1024
-
-
-def utcnow() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def format_uptime(seconds: float) -> str:
-    total = int(seconds)
-    days, rem = divmod(total, 86400)
-    hours, rem = divmod(rem, 3600)
-    minutes, secs = divmod(rem, 60)
-    return f"{days}d {hours:02d}:{minutes:02d}:{secs:02d}"
 
 
 class Collector:
@@ -199,7 +188,13 @@ class Collector:
 
     # -- Overview: deltas from the snapshot, the rest read live ───────────
 
-    def overview(self) -> OverviewResponse:
+    def overview(self, docker: DockerOverviewResponse | None = None) -> OverviewResponse:
+        """Assemble the full snapshot.
+
+        The ``docker`` section comes from a different data source (the
+        docker-socket-proxy) and is passed in by the caller; when absent
+        (e.g. in tests without a docker collector) it stays ``None``.
+        """
         return OverviewResponse(
             timestamp=utcnow(),
             cpu=self.cpu(),
@@ -207,4 +202,5 @@ class Collector:
             system=self.system(),
             disks=self.disks(),
             network=self.network(),
+            docker=docker,
         )

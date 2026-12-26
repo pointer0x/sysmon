@@ -1,6 +1,11 @@
 # Host /proc is mounted read-only, and the container shares the host's PID
 # and network namespaces, so sysmon reads every host metric: CPU, memory,
 # disks, network interfaces, load, uptime — not the container's own.
+#
+# Docker metrics go through a separate docker-socket-proxy service below:
+# the raw socket is never mounted into sysmon. The proxy exposes the Docker
+# Engine API read-only (containers only) on 127.0.0.1:2375, which sysmon
+# reaches because it shares the host network namespace.
 services:
   sysmon:
     build: .
@@ -10,6 +15,27 @@ services:
     network_mode: host
     volumes:
       - /proc:/proc:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  # Read-only gateway to the Docker Engine API. docker.sock is mounted here
+  # only; sysmon talks to 127.0.0.1:2375 and cannot do anything but GET.
+  docker-socket-proxy:
+    image: docker.io/tecnativa/docker-socket-proxy:latest
+    container_name: docker-socket-proxy
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      CONTAINERS: 1
+      POST: 0
+    # Publish on loopback only — the proxy is for this host's sysmon,
+    # nothing else should reach it.
+    ports:
+      - 127.0.0.1:2375:2375
     read_only: true
     cap_drop:
       - ALL

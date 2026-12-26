@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, computed_field
+from pydantic import BaseModel, Field, computed_field
 
 
 class CpuTimes(BaseModel):
@@ -140,6 +140,46 @@ class NetInterfaceResponse(BaseModel):
     tx_bytes_per_sec: float | None
 
 
+class PortResponse(BaseModel):
+    """A published port mapping of a container."""
+
+    container_port: str | int | None = None
+    host_ip: str = ""
+    host_port: str = ""
+    type: str = ""
+
+
+class ContainerResponse(BaseModel):
+    """One container as reported by the Docker Engine API."""
+
+    id: str
+    short_id: str
+    name: str
+    image: str
+    status: str
+    state: str
+    created: int
+    uptime_seconds: float | None
+    restart_count: int
+    ports: list[PortResponse]
+    labels: dict[str, str] = Field(default_factory=dict)
+
+
+class DockerOverviewResponse(BaseModel):
+    """Result of a live Docker daemon query.
+
+    Daemon/proxy errors never fail the endpoint: they are reported as
+    ``available=false`` with an ``error`` message instead.
+    """
+
+    timestamp: datetime
+    available: bool
+    error: str | None = None
+    containers: list[ContainerResponse] = Field(default_factory=list)
+    total: int = 0
+    running_count: int = 0
+
+
 class SystemResponse(BaseModel):
     """System-level counters from /proc (all process-related fields are
     *tasks*, i.e. threads — /proc/loadavg and /proc/stat count threads,
@@ -164,6 +204,7 @@ class OverviewResponse(BaseModel):
     system: SystemResponse
     disks: list[DiskStatResponse]
     network: list[NetInterfaceResponse]
+    docker: DockerOverviewResponse | None = None
 
 
 class RootResponse(BaseModel):
